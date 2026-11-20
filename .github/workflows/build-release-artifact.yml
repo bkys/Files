@@ -2,6 +2,11 @@ name: Files Release Artifact
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'trae/agent-iPRKMz'
+    paths:
+      - '.github/workflows/build-release-artifact.yml'
 
 permissions:
   contents: read
