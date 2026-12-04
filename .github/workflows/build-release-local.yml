@@ -1,0 +1,118 @@
+# Copyright (c) Files Community
+# Licensed under the MIT License.
+
+# Abstract:
+#   Builds the app for x64 in Release configuration, packages it as a signed
+#   MSIX bundle with a temporary self-signed certificate, and publishes the
+#   resulting package as a GitHub release asset.
+
+name: Files Local Release Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - local-build
+    paths:
+      - '.github/workflows/build-release-local.yml'
+
+permissions:
+  contents: write
+
+env:
+  SOLUTION_PATH: '${{ github.workspace }}\Files.slnx'
+  APP_PROJECT_PATH: '${{ github.workspace }}\src\Files.App\Files.App.csproj'
+  ARTIFACTS_STAGING_DIR: '${{ github.workspace }}\artifacts'
+  APPX_PACKAGE_DIR: '${{ github.workspace }}\artifacts\AppxPackages\'
+  APPX_SELFSIGNED_CERT_PATH: '${{ github.workspace }}\.github\workflows\FilesApp_SelfSigned.pfx'
+
+jobs:
+
+  build:
+
+    runs-on: windows-2025-vs2026
+
+    steps:
+
+    - name: Checkout the repository
+      uses: actions/checkout@v6
+
+    - name: Setup MSBuild
+      uses: microsoft/setup-msbuild@v3
+
+    - name: Setup NuGet
+      uses: NuGet/setup-nuget@v3
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        global-json-file: global.json
+
+    - name: Restore Files
+      shell: pwsh
+      run: |
+        msbuild $env:SOLUTION_PATH `
+          -t:Restore `
+          -p:Platform=x64 `
+          -p:Configuration=Release `
+          -p:PublishReadyToRun=true `
+          -v:quiet `
+          -clp:ErrorsOnly
+
+    - name: Create a temporary signing certificate
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path $env:ARTIFACTS_STAGING_DIR | Out-Null
+        ./.github/scripts/Generate-SelfCertPfx.ps1 -Destination "$env:APPX_SELFSIGNED_CERT_PATH"
+        $cert = Get-ChildItem Cert:\CurrentUser\My |
+          Where-Object { $_.Subject -eq 'CN=Files' } |
+          Sort-Object NotAfter -Descending |
+          Select-Object -First 1
+        Export-Certificate -Cert $cert -FilePath "$env:ARTIFACTS_STAGING_DIR\FilesApp_SelfSigned.cer"
+
+    - name: Build and package Files
+      shell: pwsh
+      run: |
+        msbuild $env:APP_PROJECT_PATH `
+          -t:Build `
+          -p:Configuration=Release `
+          -p:Platform=x64 `
+          -p:AppxBundlePlatforms=x64 `
+          -p:AppxBundle=Always `
+          -p:GenerateAppxPackageOnBuild=true `
+          -p:UapAppxPackageBuildMode=SideloadOnly `
+          -p:AppxPackageDir="$env:APPX_PACKAGE_DIR" `
+          -p:AppxPackageSigningEnabled=true `
+          -p:PackageCertificateKeyFile="$env:APPX_SELFSIGNED_CERT_PATH" `
+          -p:PackageCertificatePassword="" `
+          -p:PackageCertificateThumbprint="" `
+          -v:quiet `
+          -clp:ErrorsOnly
+
+    - name: Stage release assets
+      shell: pwsh
+      run: |
+        $manifest = [xml](Get-Content 'src\Files.App\Package.appxmanifest')
+        $version = $manifest.Package.Identity.Version
+        "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        Compress-Archive -Path "$env:APPX_PACKAGE_DIR*" -DestinationPath "$env:ARTIFACTS_STAGING_DIR\Files-AppxPackages.zip" -Force
+
+    - name: Upload the build artifacts
+      uses: actions/upload-artifact@v7
+      with:
+        name: Files-Release-x64
+        path: '${{ env.ARTIFACTS_STAGING_DIR }}/'
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: Publish the GitHub release
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $tag = "local-v$env:VERSION-${{ github.run_number }}"
+        gh release create $tag `
+          "$env:ARTIFACTS_STAGING_DIR\Files-AppxPackages.zip" `
+          "$env:ARTIFACTS_STAGING_DIR\FilesApp_SelfSigned.cer" `
+          --title "Files $env:VERSION x64 local build" `
+          --notes "Automated x64 Release build from ${{ github.sha }}. Install with the included self-signed certificate."
